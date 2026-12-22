@@ -148,3 +148,42 @@ async def test_deferred_task_completion_keeps_its_pending_id_when_provider_ids_r
         assert [(message["id"], message["content"]) for message in messages] == [("result-0", "Pending"), ("result-0", "Completed"), ("result-1", "Pending"), ("result-1", "Completed")]
     finally:
         await journal.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("next_tool", ["task", "lookup"])
+@pytest.mark.parametrize("callback", [False, True])
+async def test_late_deferred_result_preserves_the_newer_call_and_its_replay_id(next_tool, callback):
+    from deerflow.subagents.status_contract import make_subagent_additional_kwargs
+
+    store = MemoryRunEventStore()
+    journal = RunJournal("run-a", "thread", store)
+
+    def dispatch(message_id, name):
+        assistant = AIMessage(id=message_id, content="", tool_calls=[{"id": "call_0", "name": name, "args": {}}])
+        journal.on_llm_end(LLMResult(generations=[[ChatGeneration(message=assistant)]]), run_id=uuid4(), tags=["lead_agent"])
+        return assistant
+
+    try:
+        first = dispatch("ai-1", "task")
+        pending = ToolMessage(id="old", content="Pending", name="task", tool_call_id="call_0", additional_kwargs={"subagent_pending": True})
+        journal.on_chat_model_start({}, [[first, pending]], run_id=uuid4(), tags=["lead_agent"])
+        second = dispatch("ai-2", next_tool)
+        metadata = make_subagent_additional_kwargs("completed", result="Done") if next_tool == "task" else {}
+        result = ToolMessage(id="new", content="Done", name=next_tool, tool_call_id="call_0", additional_kwargs=metadata)
+        journal.on_tool_end(result, run_id=uuid4())
+
+        if callback:
+            completed = ToolMessage(id=pending.id, content="Finished", name="task", tool_call_id="call_0", additional_kwargs=make_subagent_additional_kwargs("completed", result="Finished"))
+            journal.on_tool_end(completed, run_id=uuid4())
+        fallback = ToolMessage(id=pending.id, content="Stopped", name="task", tool_call_id="call_0", additional_kwargs=make_subagent_additional_kwargs("cancelled"))
+        journal.record_deferred_task_result(fallback)
+        journal.record_deferred_task_result(fallback)
+        replay = result.model_copy(update={"id": None})
+        journal.on_chat_model_start({}, [[second, replay]], run_id=uuid4(), tags=["lead_agent"])
+        assert replay.id == result.id
+        await journal.flush()
+        messages = [row["content"] for row in await store.list_messages("thread") if row["content"].get("type") == "tool"]
+        assert [(message["id"], message["content"]) for message in messages] == [("old", "Pending"), ("new", "Done"), ("old", "Finished" if callback else "Stopped")]
+    finally:
+        await journal.close()

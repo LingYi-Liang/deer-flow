@@ -16,6 +16,7 @@ from deerflow.agents.middlewares.token_usage_middleware import (
     TokenUsageMiddleware,
     _build_todo_actions,
     _normalize_todos,
+    attribute_deferred_subagent_usage,
 )
 from deerflow.subagents.status_contract import SUBAGENT_TOKEN_USAGE_KEY
 
@@ -397,6 +398,30 @@ class TestTokenUsageMiddleware:
             "output_tokens": 8,
             "total_tokens": 98,
         }
+
+    def test_deferred_usage_follows_each_dispatch_when_call_ids_repeat(self):
+        calls = [{"id": "call_0", "name": "task", "args": {}}]
+        messages = [AIMessage(id=message_id, content="", tool_calls=calls) for message_id in ("ai-1", "ai-2")]
+        first = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+        second = {"input_tokens": 20, "output_tokens": 3, "total_tokens": 23}
+
+        updates = attribute_deferred_subagent_usage(messages, [("call_0", second, "ai-2"), ("call_0", first, "ai-1")])
+
+        assert [(message.id, message.usage_metadata) for message in updates] == [("ai-1", first), ("ai-2", second)]
+
+    @pytest.mark.parametrize("dispatch", [(), (None,), ("compacted",)], ids=["legacy", "missing-id", "compacted"])
+    def test_deferred_usage_falls_back_to_newest_matching_call(self, dispatch):
+        calls = [{"id": "call_0", "name": "task", "args": {}}]
+        messages = [
+            AIMessage(id="ai-1", content="", tool_calls=calls),
+            AIMessage(id="ai-2", content="", tool_calls=calls),
+            AIMessage(content="Latest reply"),
+        ]
+        usage = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+
+        updates = attribute_deferred_subagent_usage(messages, [("call_0", usage, *dispatch)])
+
+        assert [(message.id, message.usage_metadata) for message in updates] == [("ai-2", usage)]
 
     def test_subagent_usage_attribution_is_idempotent_when_state_is_reprocessed(self):
         middleware = TokenUsageMiddleware()

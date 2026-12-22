@@ -29,7 +29,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
@@ -450,7 +450,7 @@ class RunJournal(BaseCallbackHandler):
         self._admitted_human_ids = _admitted_prompt_ids(admitted_messages)
         self._first_human_message_captured = False
         self._captured_run_inputs: set[str] = set()
-        self._terminal_task_results: set[str] = set()
+        self._task_result_states: dict[tuple[str, str], Literal["pending", "terminal"]] = {}
         self._msg_count = 0
         self._had_llm_error_fallback = False
         self._llm_error_fallback_message: str | None = None
@@ -994,7 +994,6 @@ class RunJournal(BaseCallbackHandler):
             # A newly emitted assistant call starts a distinct occurrence,
             # even when the provider reuses an earlier call ID in this run.
             self._current_tool_result_ids.pop(tool_call_id, None)
-            self._terminal_task_results.discard(tool_call_id)
 
     def adopt_resumed_tool_calls(self, calls: Mapping[str, str]) -> None:
         """Own lead-agent calls an earlier Run paused and this Run resolves.
@@ -1014,11 +1013,18 @@ class RunJournal(BaseCallbackHandler):
         # same result identity even when a provider reuses its tool_call_id.
         if isinstance(message, ToolMessage) and not message.id:
             message.id = str(uuid4())
-        if isinstance(message, ToolMessage) and message.name == "task":
+        deferred = False
+        if isinstance(message, ToolMessage) and message.name == "task" and message.id:
             from deerflow.subagents.status_contract import read_subagent_result_metadata
 
+            # A pending result and its terminal callback share an ID even if a
+            # later dispatch has already reused the provider's tool_call_id.
+            key = (message.tool_call_id, message.id)
+            deferred = key in self._task_result_states
             if read_subagent_result_metadata(message.additional_kwargs) is not None:
-                self._terminal_task_results.add(message.tool_call_id)
+                self._task_result_states[key] = "terminal"
+            elif message.additional_kwargs.get("subagent_pending") is True and self._current_run_tool_call_names.get(message.tool_call_id) == "task":
+                self._task_result_states.setdefault(key, "pending")
         self._put(
             event_type=LLM_TOOL_RESULT_EVENT.event_type,
             category=LLM_TOOL_RESULT_EVENT.category,
@@ -1027,7 +1033,8 @@ class RunJournal(BaseCallbackHandler):
         identity = self._message_identity(message)
         if identity:
             self._persisted_tool_message_identities.add(identity)
-        if isinstance(message, ToolMessage) and message.tool_call_id in self._current_run_tool_call_names and message.id:
+        # A late completion must not take over the latest call's idless replays.
+        if not deferred and isinstance(message, ToolMessage) and message.tool_call_id in self._current_run_tool_call_names and message.id:
             self._current_tool_result_ids[message.tool_call_id] = message.id
         self._record_message_summary(message)
 
@@ -1037,7 +1044,11 @@ class RunJournal(BaseCallbackHandler):
         A real on_tool_end result wins over a cancellation/failure fallback.
         This never rewrites the model's earlier pending ToolMessage.
         """
-        if not self._closed and self._current_run_tool_call_names.get(message.tool_call_id) == "task" and message.tool_call_id not in self._terminal_task_results:
+        state = self._task_result_states.get((message.tool_call_id, message.id)) if message.id else None
+        if self._closed or state == "terminal":
+            return
+        # A fast failure can arrive before the pending message is reconciled.
+        if state == "pending" or self._current_run_tool_call_names.get(message.tool_call_id) == "task":
             self._persist_tool_result_message(message)
 
     def record_steered_response(self, message: AIMessage) -> None:
@@ -1990,6 +2001,7 @@ class RunJournal(BaseCallbackHandler):
         self._seen_llm_starts.clear()
         self._current_run_tool_call_names.clear()
         self._current_tool_result_ids.clear()
+        self._task_result_states.clear()
         self._persisted_ai_message_identities.clear()
         self._persisted_tool_message_identities.clear()
         self._produced_artifacts.clear()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from collections.abc import Iterable
 from typing import Any, override
 
 from langchain.agents import AgentState
@@ -292,7 +293,10 @@ def _add_subagent_usage(message: AIMessage, usage: dict[str, int]) -> AIMessage:
     return message.model_copy(update={"usage_metadata": merged})
 
 
-def attribute_deferred_subagent_usage(messages: list[Any], deferred: list[tuple[str, dict[str, int]]]) -> list[AIMessage]:
+def attribute_deferred_subagent_usage(
+    messages: list[Any],
+    deferred: Iterable[tuple[str, dict[str, int]] | tuple[str, dict[str, int], str | None]],
+) -> list[AIMessage]:
     """Return AIMessage copies carrying usage of subagents that outlived their ToolMessage.
 
     A steered task's pending ToolMessage is no longer next to the latest
@@ -301,9 +305,16 @@ def attribute_deferred_subagent_usage(messages: list[Any], deferred: list[tuple[
     """
     updates: dict[int, AIMessage] = {}
     indexes = [idx for idx in range(len(messages) - 1, -1, -1) if isinstance(messages[idx], AIMessage)]
-    for tool_call_id, usage in deferred:
-        # Compaction can drop the dispatch, so fall back to the newest AIMessage.
-        target = next((idx for idx in indexes if _has_tool_call(messages[idx], tool_call_id)), indexes[0] if indexes else None)
+    for entry in deferred:
+        tool_call_id, usage = entry[:2]
+        dispatch_message_id = entry[2] if len(entry) == 3 else None
+        # Providers can reuse a call ID in a later response. Only fall back to
+        # the newest matching call (then newest AIMessage) for missing dispatches.
+        target = None
+        if dispatch_message_id:
+            target = next((idx for idx in indexes if messages[idx].id == dispatch_message_id), None)
+        if target is None:
+            target = next((idx for idx in indexes if _has_tool_call(messages[idx], tool_call_id)), indexes[0] if indexes else None)
         if target is None:
             logger.warning("Token budget missed subagent usage for %s: no AIMessage to charge", tool_call_id)
             continue

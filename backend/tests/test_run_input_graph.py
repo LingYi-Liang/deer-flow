@@ -1,6 +1,7 @@
 """Real graph boundaries, native checkpoint receipts and control actions."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from typing import Annotated
 
@@ -12,12 +13,13 @@ from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, Tool
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import InjectedToolCallId, tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph.message import add_messages
 from langgraph.types import Command
 from pydantic import ConfigDict
 
 from deerflow.agents.middlewares.run_input_middleware import RunInputAdmissionMiddleware, RunInputMiddleware, RunInputReplanMiddleware
 from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
-from deerflow.agents.thread_state import ThreadState
+from deerflow.agents.thread_state import ThreadState, get_thread_state_schema
 from deerflow.config.token_budget_config import TokenBudgetConfig
 from deerflow.runtime.runs.input_control import ChildInputGate, RunInputControl
 from deerflow.runtime.runs.inputs import INPUT_CONTEXT_KEY, RunInputs
@@ -292,6 +294,158 @@ async def _run_controller():
     inputs = RunInputs(store, "run", "owner", "worker")
     saver = InMemorySaver()
     return inputs, saver, RunInputControl(inputs, agent_runs=SimpleNamespace(), thread_id="thread", checkpointer=saver)
+
+
+def _reused_task_request(message_id):
+    dispatch = AIMessage(id=message_id, content="", tool_calls=[{"name": "task", "args": {}, "id": "call_0"}])
+    return SimpleNamespace(tool_call=dispatch.tool_calls[0], state={"messages": [dispatch]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_dispatch_id", [True, False])
+async def test_priority_task_reusing_a_paused_call_id_owns_its_gate_and_execution(monkeypatch, with_dispatch_id):
+    from deerflow.subagents import executor
+
+    inputs, _, control = await _run_controller()
+    first = _reused_task_request("ai-1" if with_dispatch_id else None)
+    second = _reused_task_request("ai-2" if with_dispatch_id else None)
+    cancelled, fallbacks = [], []
+    monkeypatch.setattr(executor, "get_background_task_result", lambda _: None)
+    monkeypatch.setattr(executor, "request_cancel_background_task", cancelled.append)
+    control.on_result = fallbacks.append
+    priority_started = asyncio.Event()
+    original_gate = asyncio.get_running_loop().create_future()
+
+    async def original(request):
+        # Even a late lookup without a dispatch ID belongs to this handler.
+        await priority_started.wait()
+        gate = control.child("call_0")
+        control.bind_execution("call_0", "exec-1")
+        original_gate.set_result(gate)
+        await gate.boundary()
+        return ToolMessage(id=gate.result_id, name="task", tool_call_id="call_0", content="Original done")
+
+    async def priority(request):
+        gate = control.child("call_0")
+        assert gate is not paused and not gate.can_queue
+        control.bind_execution("call_0", "exec-2")
+        priority_started.set()
+        assert await original_gate is paused
+        assert gate.resume.is_set() and paused.paused.is_set()
+        await gate.boundary()
+        return ToolMessage(id=gate.result_id, name="task", tool_call_id="call_0", content="Priority done")
+
+    try:
+        await inputs.submit("update", "Handle this first", "steer")
+        pending = await control.wait_tool(first, original)
+        paused = control.child("call_0")
+        update = await control.deliver(first.state)
+        reply = await asyncio.wait_for(control.wait_tool(second, priority), 2)
+        messages = add_messages([*first.state["messages"], pending], [*update["messages"], *second.state["messages"], reply])
+        assert [m.id for m in messages if isinstance(m, ToolMessage)] == [pending.id, reply.id]
+        assert pending.id == paused.result_id and reply.id != pending.id
+        assert control.child("call_0") is paused
+        await control.stop_children(all_children=True)
+        assert sorted(cancelled) == ["exec-1", "exec-2"]
+        cancelled.clear()
+    finally:
+        await control.close()
+    assert sorted(cancelled) == ["exec-1", "exec-2"]
+    assert [m.id for m in fallbacks] == [pending.id]
+
+
+@pytest.mark.asyncio
+async def test_explicit_dispatch_targets_only_the_interrupted_child_when_call_ids_repeat(monkeypatch):
+    from deerflow.subagents import executor
+
+    inputs, _, control = await _run_controller()
+    cancelled = []
+    monkeypatch.setattr(executor, "get_background_task_result", lambda _: None)
+    monkeypatch.setattr(executor, "request_cancel_background_task", cancelled.append)
+    try:
+        first = control.child("call_0", dispatch_message_id="ai-1")
+        first.resume.clear()
+        await inputs.submit("update", "Handle this first", "steer")
+        await control.deliver({})
+        second = control.child("call_0", dispatch_message_id="ai-2")
+        control.bind_execution("call_0", "exec-2")
+        control.bind_execution("call_0", "exec-1", dispatch_message_id="ai-1")
+        assert control.child("call_0") is second
+        assert control.child("call_0", dispatch_message_id="ai-1") is first
+        assert control.resume_children("Revise") == ["call_0"]
+        assert (await first.boundary())["messages"][0].content == "Revise"
+        assert await second.boundary() is None
+        await control.stop_children()
+        assert cancelled == ["exec-1"]
+    finally:
+        await control.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["full", "delta"])
+async def test_steered_tasks_reusing_a_call_id_keep_both_receipts_and_charge_their_dispatches(mode):
+    from _agent_e2e_helpers import FakeToolCallingModel
+
+    inputs, saver, control = await _run_controller()
+    release = asyncio.Event()
+
+    @tool
+    async def task(job: int) -> Command:
+        """Finish both children only after both dispatches have been steered."""
+        await inputs.submit(f"update-{job}", "Handle this first", "steer")
+        await release.wait()
+        result = _task_result("call_0", job * 200)
+        result.update["messages"][0].content = f"Done {job}"
+        return result
+
+    dispatches = [AIMessage(id=f"ai-{job}", content="", tool_calls=[{"id": "call_0", "name": "task", "args": {"job": job}}]) for job in (1, 2)]
+    model = FakeToolCallingModel(responses=[*dispatches, *(AIMessage(content="Done") for _ in range(3))])
+    graph = create_agent(model, tools=[task], middleware=[RunInputAdmissionMiddleware(), RunInputMiddleware()], state_schema=get_thread_state_schema(mode), context_schema=dict, checkpointer=saver)
+    config = {"configurable": {"thread_id": "thread"}}
+    try:
+        async with asyncio.timeout(10):
+            async for state in graph.astream({"messages": [HumanMessage(content="Start")]}, config, context={INPUT_CONTEXT_KEY: control}, stream_mode="values"):
+                if any(m.additional_kwargs.get("run_input_id") == "update-2" for m in state["messages"]):
+                    release.set()
+        messages = state["messages"]
+        pending = [m for m in messages if isinstance(m, ToolMessage) and m.additional_kwargs.get("subagent_pending")]
+        receipts = [m for m in messages if isinstance(m, HumanMessage) and m.name == "subagent-result"]
+        assert len(pending) == len({m.id for m in pending}) == 2
+        assert len(receipts) == 2
+        assert {m.id for m in receipts} == {f"run-input-result-run-{m.id}" for m in pending}
+        payloads = sorted((json.loads(m.content) for m in receipts), key=lambda data: data["result"])
+        assert payloads == [{"source": "subagent", "task_call_id": "call_0", "result": f"Done {job}"} for job in (1, 2)]
+        assert all(m.additional_kwargs == {"hide_from_ui": True, "untrusted_input": True, "origin_task_id": "call_0", "run_id": "run"} for m in receipts)
+        assert [(m.id, m.usage_metadata["total_tokens"]) for m in messages if isinstance(m, AIMessage) and m.tool_calls] == [("ai-1", 200), ("ai-2", 400)]
+    finally:
+        release.set()
+        await control.close()
+
+
+@pytest.mark.asyncio
+async def test_ordinary_reuse_does_not_reopen_a_finished_deferred_task_on_close():
+    inputs, _, control = await _run_controller()
+    fallbacks = []
+    control.on_result = fallbacks.append
+    release = asyncio.Event()
+
+    async def handler(request):
+        await release.wait()
+        return ToolMessage(content="Done", name="task", tool_call_id="call_0")
+
+    try:
+        await inputs.submit("update", "Handle this first", "steer")
+        pending = await control.wait_tool(_reused_task_request("ai-1"), handler)
+        assert pending.additional_kwargs["subagent_pending"]
+        release.set()
+        await asyncio.gather(*control.tasks)
+        await control.deliver({})
+        ordinary = await control.wait_tool(_reused_task_request("ai-2"), handler)
+        assert ordinary.content == "Done"
+    finally:
+        release.set()
+        await control.close()
+    assert not fallbacks
 
 
 @pytest.mark.asyncio

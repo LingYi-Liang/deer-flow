@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from contextvars import ContextVar
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -13,6 +14,14 @@ from deerflow.utils.messages import SUBAGENT_RESULT_MESSAGE_NAME, find_tool_disp
 
 from .inputs import RunInputs
 from .schemas import GOAL_RUN_HARD_STOP_REASONS
+
+# (provider call ID, issuing AIMessage ID, gate result ID). The first
+# dispatch-less gate keeps its legacy address for direct callers.
+type _ChildKey = str | tuple[str, str | None, str]
+
+
+def _call_id(key: _ChildKey) -> str:
+    return key if isinstance(key, str) else key[0]
 
 
 class ChildInputGate:
@@ -76,28 +85,50 @@ class RunInputControl:
         self.steering_active = False
         self.tasks: set[asyncio.Task] = set()
         self.observed_tasks: set[asyncio.Task] = set()
-        self.children: dict[str, tuple[ChildInputGate, str | None]] = {}
-        self.interrupted_children: set[str] = set()
+        self.children: dict[_ChildKey, tuple[ChildInputGate, str | None]] = {}
+        self._active_child: ContextVar[_ChildKey | None] = ContextVar("active_child", default=None)
+        self.interrupted_children: set[_ChildKey] = set()
         self.receipts: list[HumanMessage] = []
-        self.deferred_usage: list[tuple[str, dict[str, int]]] = []
-        self.pending_calls: set[str] = set()
-        self.finished_calls: set[str] = set()
+        self.deferred_usage: list[tuple[str, dict[str, int], str | None]] = []
+        self.pending_calls: set[_ChildKey] = set()
         self.on_result = on_result
         self.on_replan = on_replan
         self.abandoned = False
 
-    def child(self, call_id):
-        if call_id in self.children and not self.children[call_id][0].closed:
-            return self.children[call_id][0]
-        # A provider can reuse a finished call's ID; no delivered steer holds the new work.
-        self.interrupted_children.discard(call_id)
+    def _new_child(self, call_id: str, dispatch_message_id: str | None) -> _ChildKey:
         gate = ChildInputGate(can_queue=not any(not old.resume.is_set() and not old.closed for old, _ in self.children.values()))
-        self.children[call_id] = (gate, None)
-        return gate
+        key: _ChildKey = (call_id, dispatch_message_id, gate.result_id)
+        if dispatch_message_id is None and call_id not in self.children:
+            key = call_id
+        self.children[key] = (gate, None)
+        return key
 
-    def bind_execution(self, call_id, execution_id):
-        gate, _ = self.children[call_id]
-        self.children[call_id] = (gate, execution_id)
+    def _child_key(self, call_id: str, dispatch_message_id: str | None) -> _ChildKey | None:
+        active = self._active_child.get()
+        if active is not None and _call_id(active) == call_id:
+            active_dispatch = active[1] if isinstance(active, tuple) else None
+            if not dispatch_message_id or active_dispatch in (None, dispatch_message_id):
+                return active
+        # Outside the handler, an unqualified lookup follows the latest open gate.
+        for key, (gate, _) in reversed(self.children.items()):
+            if gate.closed or _call_id(key) != call_id:
+                continue
+            if not dispatch_message_id or (isinstance(key, tuple) and key[1] == dispatch_message_id):
+                return key
+        return None
+
+    def child(self, call_id: str, dispatch_message_id: str | None = None) -> ChildInputGate:
+        key = self._child_key(call_id, dispatch_message_id)
+        if key is None:
+            key = self._new_child(call_id, dispatch_message_id)
+        return self.children[key][0]
+
+    def bind_execution(self, call_id: str, execution_id: str, dispatch_message_id: str | None = None) -> None:
+        key = self._child_key(call_id, dispatch_message_id)
+        if key is None:
+            raise KeyError(call_id)
+        gate, _ = self.children[key]
+        self.children[key] = (gate, execution_id)
 
     async def pending(self):
         state = await self.inputs.read()
@@ -121,8 +152,8 @@ class RunInputControl:
             # resume the children that wait_tool paused for it. Only the
             # children a delivered steer interrupted may stay paused.
             held = self.interrupted_children if self.steering_active else set()
-            for call_id, (gate, _) in self.children.items():
-                if call_id not in held:
+            for key, (gate, _) in self.children.items():
+                if key not in held:
                     gate.release()
         for entry in entries:
             self.delivered.add(entry["id"])
@@ -162,13 +193,18 @@ class RunInputControl:
         # the steered entry and the captured one are the same delegation. Held
         # per wait, not per call id: a later response reusing the id while this
         # call is still observed must not take over its args or dispatch.
-        message_id = find_tool_dispatch_message_id(getattr(request, "state", None), request.tool_call["id"])
+        call_id = request.tool_call["id"]
+        message_id = find_tool_dispatch_message_id(getattr(request, "state", None), call_id)
         dispatch = AIMessage(content="", id=message_id, tool_calls=[dict(request.tool_call)])
-        self.finished_calls.discard(request.tool_call["id"])
         # Create the gate before scheduling: an immediately available input
         # can arrive before the tool handler reaches the native executor.
-        gate = self.child(request.tool_call["id"])
-        native = asyncio.create_task(handler(request))
+        key = self._new_child(call_id, message_id)
+        gate, _ = self.children[key]
+        token = self._active_child.set(key)
+        try:
+            native = asyncio.create_task(handler(request))
+        finally:
+            self._active_child.reset(token)
         native.add_done_callback(lambda _: gate.close())
         self.tasks.add(native)
         try:
@@ -176,10 +212,9 @@ class RunInputControl:
                 if await self.pending():
                     for child_gate, _ in self.children.values():
                         child_gate.resume.clear()
-                    call_id = request.tool_call["id"]
-                    self.pending_calls.add(call_id)
+                    self.pending_calls.add(key)
                     self.observed_tasks.add(native)
-                    watcher = asyncio.create_task(self._observe(native, call_id, dispatch))
+                    watcher = asyncio.create_task(self._observe(native, key, dispatch))
                     self.tasks.add(watcher)
                     return ToolMessage(
                         id=gate.result_id,
@@ -195,54 +230,55 @@ class RunInputControl:
             await asyncio.gather(native, return_exceptions=True)
             raise
 
-    async def _observe(self, native, call_id, dispatch):
+    async def _observe(self, native, key: _ChildKey, dispatch: AIMessage):
         try:
             result = await native
             message = result.update["messages"][0] if hasattr(result, "update") else result
         except asyncio.CancelledError:
             raise
         except Exception:
-            message = self._failure(call_id, "failed", "The subagent result could not be collected")
+            message = self._failure(key, "failed", "The subagent result could not be collected")
         from deerflow.agents.middlewares.delegation_ledger import extract_delegations
         from deerflow.subagents.status_contract import SUBAGENT_TOKEN_USAGE_KEY, normalize_token_usage
 
-        self.finished_calls.add(call_id)
+        self.pending_calls.discard(key)
+        call_id = _call_id(key)
+        result_id = self.children[key][0].result_id if key in self.children else uuid4()
         self.delegations.extend({**entry, "run_id": self.inputs.run_id} for entry in extract_delegations([dispatch, message]))
         usage = normalize_token_usage(message.additional_kwargs.get(SUBAGENT_TOKEN_USAGE_KEY))
         if usage:
-            self.deferred_usage.append((call_id, usage))
+            self.deferred_usage.append((call_id, usage, dispatch.id))
         self.receipts.append(
             HumanMessage(
                 content=json.dumps({"source": "subagent", "task_call_id": call_id, "result": message.content}, ensure_ascii=False),
                 name=SUBAGENT_RESULT_MESSAGE_NAME,
-                id="run-input-result-" + self.inputs.run_id + "-" + call_id,
+                id=f"run-input-result-{self.inputs.run_id}-{result_id}",
                 additional_kwargs={"hide_from_ui": True, "untrusted_input": True, "origin_task_id": call_id, "run_id": self.inputs.run_id},
             )
         )
 
-    def _failure(self, call_id, status, text):
+    def _failure(self, key: _ChildKey, status, text):
         from deerflow.subagents.status_contract import make_subagent_additional_kwargs
 
-        child = self.children.get(call_id)
-        message = ToolMessage(id=child[0].result_id if child else None, content=text, tool_call_id=call_id, name="task", additional_kwargs=make_subagent_additional_kwargs(status, error=text))
+        child = self.children.get(key)
+        message = ToolMessage(id=child[0].result_id if child else None, content=text, tool_call_id=_call_id(key), name="task", additional_kwargs=make_subagent_additional_kwargs(status, error=text))
         if self.on_result is not None:
             self.on_result(message)
         return message
 
     def resume_children(self, instructions=""):
         accepted = []
-        for call_id, (gate, _) in self.children.items():
-            if call_id in self.interrupted_children:
-                if gate.release(instructions):
-                    accepted.append(call_id)
+        for key, (gate, _) in self.children.items():
+            if key in self.interrupted_children and gate.release(instructions):
+                accepted.append(_call_id(key))
         return accepted
 
     async def stop_children(self, *, all_children=False):
         from deerflow.subagents.executor import get_background_task_result, request_cancel_background_task
 
         results = []
-        for call_id, (gate, execution_id) in list(self.children.items()):
-            if not all_children and call_id not in self.interrupted_children:
+        for key, (gate, execution_id) in list(self.children.items()):
+            if not all_children and key not in self.interrupted_children:
                 continue
             if execution_id:
                 result = get_background_task_result(execution_id)
@@ -290,12 +326,14 @@ class RunInputControl:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
-        for call_id in self.pending_calls - self.finished_calls:
-            self._failure(call_id, "cancelled", "The parent Run stopped before this subagent result was collected")
+        for key in self.pending_calls:
+            self._failure(key, "cancelled", "The parent Run stopped before this subagent result was collected")
+        self.pending_calls.clear()
         self.on_result = None
         self.on_replan = None
         self.tasks.clear()
         self.observed_tasks.clear()
+        self.interrupted_children.clear()
         self.children.clear()
 
 
